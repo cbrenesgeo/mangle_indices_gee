@@ -1,0 +1,187 @@
+/*********************** Parámetros *************************/
+var startDate1    = '2020-01-01';
+var endDate1      = '2020-02-28';
+var startDate2    = '2025-01-01';
+var endDate2      = '2025-02-28';
+var maxCloudCover = 20;
+
+var aoiGeom = geometry;
+
+// Etiquetas de periodo
+var label1 = ee.Date(startDate1).format('YYYY').getInfo(); // "2020"
+var label2 = ee.Date(startDate2).format('YYYY').getInfo(); // "2024"
+
+/***************** Utilidades Landsat L2 ********************/
+// Escala/offset para SR de L2 (USGS C2 L2)
+function scaleSR(img) {
+  var scaled = img.select(['SR_B2','SR_B3','SR_B4','SR_B5','SR_B6','SR_B7'])
+                  .multiply(0.0000275).add(-0.2)
+                  .copyProperties(img, ['system:time_start']);
+  // Mantener QA_PIXEL y volver a unir bandas SR escaladas
+  return img.addBands(scaled, null, true);
+}
+
+// Máscara nubes/sombras con QA_PIXEL (bits 3 = cloud shadow, 4 = cloud)
+function maskClouds(img) {
+  var qa = img.select('QA_PIXEL');
+  var mask = qa.bitwiseAnd(1 << 3).eq(0) // no shadow
+              .and(qa.bitwiseAnd(1 << 4).eq(0)); // no cloud
+  return img.updateMask(mask);
+}
+
+/******************* Índices de manglar *********************/
+function addMangroveIndices(image) {
+  // Ya escalado a reflectancia [~ -0.2 .. 1]
+  var blue   = image.select('SR_B2');
+  var green  = image.select('SR_B3');
+  var red    = image.select('SR_B4');
+  var nir    = image.select('SR_B5');
+  var swir1  = image.select('SR_B6');
+  var swir2  = image.select('SR_B7');
+
+  // MI (similar a NDNI/NDMI style, re-escalado *1000 como pedías)
+  var MI = nir.subtract(swir1)
+              .divide(nir.add(swir1))
+              .multiply(1000)
+              .rename('MI');
+
+  // WI (weighted index) – usa bandas escaladas
+  var WI = blue.multiply(0.0315)
+           .add(green.multiply(0.2021))
+           .add(red.multiply(0.3102))
+           .add(nir.multiply(0.1594))
+           .add(swir1.multiply(-0.6806))
+           .add(swir2.multiply(-0.6109))
+           .rename('WI');
+
+  // GVI (Green-Red)
+  var GVI = green.subtract(red)
+                 .divide(green.add(red))
+                 .rename('GVI');
+
+  // MRI = 2 * WI * GVI
+  var MRI = WI.multiply(GVI).multiply(2).rename('MRI');
+
+  // NDVI / MNDWI para MMRI
+  var NDVI  = nir.subtract(red).divide(nir.add(red)).rename('NDVI');
+  var MNDWI = green.subtract(swir1).divide(green.add(swir1)).rename('MNDWI');
+
+  var MMRI = MNDWI.abs()
+                   .subtract(NDVI.abs())
+                   .divide(MNDWI.abs().add(NDVI.abs()))
+                   .rename('MMRI');
+
+  return image.addBands([MI, MRI, MMRI]);
+}
+
+/****************** Colecciones por periodo *****************/
+function getCollection(start, end) {
+  // L8 T1 y T2
+  var l8_t1 = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2')
+                .filterBounds(aoiGeom)
+                .filterDate(start, end)
+                .filter(ee.Filter.lt('CLOUD_COVER', maxCloudCover));
+  var l8_t2 = ee.ImageCollection('LANDSAT/LC08/C02/T2_L2')
+                .filterBounds(aoiGeom)
+                .filterDate(start, end)
+                .filter(ee.Filter.lt('CLOUD_COVER', maxCloudCover));
+
+  // L9 T1 y T2 (por si aplica en segundo periodo)
+  var l9_t1 = ee.ImageCollection('LANDSAT/LC09/C02/T1_L2')
+                .filterBounds(aoiGeom)
+                .filterDate(start, end)
+                .filter(ee.Filter.lt('CLOUD_COVER', maxCloudCover));
+  var l9_t2 = ee.ImageCollection('LANDSAT/LC09/C02/T2_L2')
+                .filterBounds(aoiGeom)
+                .filterDate(start, end)
+                .filter(ee.Filter.lt('CLOUD_COVER', maxCloudCover));
+
+  // Unir todo y asegurar que haya algo
+  var col = l8_t1.merge(l8_t2).merge(l9_t1).merge(l9_t2);
+  return col;
+}
+
+/******************* Composición mediana ********************/
+function prepareComposite(col, start) {
+  var proc = col
+    .map(scaleSR)
+    .map(maskClouds)
+    .map(function(img){
+      return img.copyProperties(img, ['system:time_start']);
+    })
+    .map(addMangroveIndices);
+
+  var count  = proc.size();
+  var median = proc.median().select(['SR_B2','SR_B3','SR_B4','SR_B5','SR_B6','SR_B7','MI','MRI','MMRI']);
+  var blank  = ee.Image.constant([0,0,0,0,0,0,0,0,0])
+                   .rename(['SR_B2','SR_B3','SR_B4','SR_B5','SR_B6','SR_B7','MI','MRI','MMRI'])
+                   .clip(aoiGeom);
+
+  return ee.Image(ee.Algorithms.If(count.gt(0), median, blank))
+           .set('system:time_start', ee.Date(start).millis())
+           .clip(aoiGeom);
+}
+
+/******************* Generar periodos T1/T2 *****************/
+var colT1 = getCollection(ee.Date(startDate1), ee.Date(endDate1));
+var colT2 = getCollection(ee.Date(startDate2), ee.Date(endDate2));
+
+var imgT1 = prepareComposite(colT1, ee.Date(startDate1));
+var imgT2 = prepareComposite(colT2, ee.Date(startDate2));
+
+/****************** Máscaras binarias (umbrales) ************/
+var thresholds = { MI:500, MRI:0.1, MMRI:0.2 };
+
+function makeMask(img, band) {
+  return img.select(band).gt(thresholds[band]).rename('mask_' + band).clip(aoiGeom);
+}
+
+var maskMI_T1   = makeMask(imgT1, 'MI');
+var maskMRI_T1  = makeMask(imgT1, 'MRI');
+var maskMMRI_T1 = makeMask(imgT1, 'MMRI');
+
+var maskMI_T2   = makeMask(imgT2, 'MI');
+var maskMRI_T2  = makeMask(imgT2, 'MRI');
+var maskMMRI_T2 = makeMask(imgT2, 'MMRI');
+
+/****************** Cambios (T2 - T1) ***********************/
+var changeMI_r   = maskMI_T2.subtract(maskMI_T1).rename('change_MI').clip(aoiGeom);
+var changeMRI_r  = maskMRI_T2.subtract(maskMRI_T1).rename('change_MRI').clip(aoiGeom);
+var changeMMRI_r = maskMMRI_T2.subtract(maskMMRI_T1).rename('change_MMRI').clip(aoiGeom);
+
+/****************** Visualización ***************************/
+Map.centerObject(aoiGeom, 11);
+
+// OJO: reflectancias ya escaladas (0–1 aprox). Para RGB, re-escalo 0–0.3
+var rgbVis = {bands: ['SR_B4','SR_B3','SR_B2'], min: 0.0, max: 0.3};
+var idxVis = {min: -1000, max: 1000, palette: ['white','blue','green','red']}; // MI*1000
+var maskVis  = {min: 0, max: 1, palette: ['00000000','00FF00']};
+var changeVis= {min: -1, max: 1, palette: ['red','white','blue']};
+
+// Medianas RGB por periodo
+Map.addLayer(imgT1, rgbVis,   'RGB_' + label1 + '_recorte');
+Map.addLayer(imgT2, rgbVis,   'RGB_' + label2 + '_recorte');
+
+// Índices y máscaras por periodo
+['MI','MRI','MMRI'].forEach(function(b) {
+  Map.addLayer(imgT1.select(b), idxVis,  b + '_' + label1 + '_recorte');
+  Map.addLayer(imgT2.select(b), idxVis,  b + '_' + label2 + '_recorte');
+  Map.addLayer(makeMask(imgT1, b), maskVis, 'Manglar_' + b + '_' + label1 + '_recorte');
+  Map.addLayer(makeMask(imgT2, b), maskVis, 'Manglar_' + b + '_' + label2 + '_recorte');
+});
+
+// Cambios binarios
+Map.addLayer(changeMI_r,   changeVis, 'Cambio_MI_recorte');
+Map.addLayer(changeMRI_r,  changeVis, 'Cambio_MRI_recorte');
+Map.addLayer(changeMMRI_r, changeVis, 'Cambio_MMRI_recorte');
+
+/****************** Exportar *******************************/
+Export.image.toDrive({
+  image:          imgT1.select(['MI','MRI','MMRI']).toFloat(),
+  description:    'manglar_indices_' + label1 + '_recorte',
+  folder:         'CUERVAL',
+  fileNamePrefix: 'manglar_indices_' + label1 + '_recorte',
+  region:         aoiGeom,
+  scale:          30,
+  maxPixels:      1e10
+});
